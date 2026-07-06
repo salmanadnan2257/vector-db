@@ -1,0 +1,15 @@
+# Core engine + HTTP server. Install with: pip install -e .
+numpy>=1.26,<3
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27
+pydantic>=2.6
+
+# Optional, benchmark comparison against the C reference (not a runtime dep):
+#   faiss-cpu>=1.7
+# Optional, regenerate embeddings from text via Vertex AI:
+#   google-auth>=2.0
+#   requests>=2.31
+#   scikit-learn>=1.3   # only to load the 20 Newsgroups corpus
+# Development:
+#   pytest>=8.0
