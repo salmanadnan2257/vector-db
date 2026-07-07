@@ -215,6 +215,7 @@ without Vertex access can still run the benchmark from the committed cache.
   node's neighbors at once, and dropping a per-candidate `np.stack` in the
   heuristic, helped, but a from-scratch Python HNSW is still ~orders of magnitude
   slower to build than FAISS. I chose to report that honestly rather than hide it.
+- **Writing the exhaustive project documentation honestly.** The first documentation attempt stalled mid-task. Getting the diagrams to compile surfaced three separate LaTeX bugs (an invalid forest key, a malformed tikz option, a misaligned path label) plus a stray non-Latin character, none of which were visible until an actual compile attempt failed.
 
 ## What I learned
 
