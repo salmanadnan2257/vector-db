@@ -1,0 +1,1751 @@
+% explainer-source-hash: 97e4844bb4a061ec88da9b5e17b8b41921eee1c18bbe67df009af3041f5ccb32
+% explainer-source-commit: a75fcef823ff7c16d18f1064fcde40599e8c2453
+% explainer-generated: 2026-07-16
+% Regenerate with /explain-all (see WIRING.md). Do not edit this stamp by hand:
+% it is how the toolchain knows whether this document still matches the code.
+\documentclass[11pt,a4paper]{article}
+\input{preamble}
+
+\title{\textbf{vectordb}\\[0.3em]
+\large A vector database with an HNSW index built from the paper\\[0.2em]
+\normalsize Deep Dive: an exhaustive, first-principles walkthrough}
+\author{Explainer for Salman Adnan's portfolio}
+\date{}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+\begin{keyidea}{What you are about to read}
+\file{vectordb} is a search engine for \emph{meaning} rather than for words. You
+give it a list of numbers that represents a document, and it gives you back the
+stored documents whose numbers are most similar. The interesting part is not the
+idea; it is that finding the closest numbers among millions of candidates is
+genuinely hard, and this project implements the state-of-the-art algorithm for it
+(HNSW) directly from the 2018 research paper, rather than calling a library that
+already contains it.
+
+This document assumes you know nothing about vectors, embeddings, or nearest
+neighbour search. Every term is defined the first time it appears. By the end you
+should be able to explain, from memory, how the index is built, how a query
+descends through it, why it is fast, and exactly where it is weaker than the C
+libraries it is measured against.
+\end{keyidea}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{First principles: what problem is being solved}
+
+\subsection{From things to numbers: what a vector is}
+
+\begin{jargon}{Vector}
+An ordered list of numbers, for example $[0.12,\ -0.94,\ 0.33]$. That is all. The
+number of entries in the list is its \emph{dimensionality} (this example is
+3-dimensional). You can picture a 3-dimensional vector as an arrow from the origin
+to a point in ordinary space. The vectors in this project have 768 entries, which
+you cannot picture, but every rule that holds in 3 dimensions still holds
+arithmetically in 768.
+\end{jargon}
+
+\begin{jargon}{Embedding}
+A vector produced by a machine-learning model that is designed so that
+\emph{similar things get similar vectors}. Feed the model the text of a news
+article and it returns 768 numbers. Feed it a different article about the same
+topic and it returns 768 \emph{different but nearby} numbers. The model has turned
+"is about the same subject" into "is close in space", which is useful because
+closeness in space is something a computer can compute.
+\end{jargon}
+
+This project does not create embeddings; it stores and searches them. Exactly one
+script in the repository calls an embedding model
+(\file{benchmarks/generate\_embeddings.py}, which uses Google's
+\code{text-embedding-005}), and it exists only to produce realistic test data. The
+database itself never sees text. It sees rows of numbers.
+
+\begin{keyidea}{Why anyone wants this}
+Once meaning is geometry, "find me documents similar to this one" becomes "find me
+the stored points nearest to this point". This single mechanism underlies semantic
+search, recommendation systems, de-duplication, and the retrieval step in
+retrieval-augmented generation for large language models. Systems like FAISS,
+hnswlib, Pinecone and Qdrant all exist to answer that one question quickly. This
+project builds the core of one, to understand it.
+\end{keyidea}
+
+\subsection{Nearest-neighbour search, and why the obvious method fails}
+
+\begin{jargon}{Nearest-neighbour search (kNN)}
+Given a \emph{query} vector $q$ and a collection of $n$ stored vectors, return the
+$k$ stored vectors closest to $q$. "Closest" is measured by a distance function.
+With $k=10$ you are asking for the ten most similar stored items.
+\end{jargon}
+
+The obvious method is to measure the distance from $q$ to every single stored
+vector, then keep the ten smallest. This is called \emph{brute force}, \emph{exact}
+or \emph{flat} search, and this project implements it in \file{vectordb/flat.py}.
+It is perfectly correct: it cannot possibly miss the true nearest neighbour,
+because it looked at everything.
+
+It is also too slow. Its cost is $O(n)$ distance computations per query, and each
+distance computation touches all 768 numbers. The project measures this honestly:
+searching 17{,}000 vectors by brute force takes about 65.7\,ms per query, which is
+roughly 15 queries per second. At 17 thousand vectors that is merely bad. At 17
+million it is unusable, and real systems hold far more than that.
+
+\begin{jargon}{$O(n)$, "big-O" notation}
+A shorthand for how the running cost grows as the input grows. $O(n)$ means the
+work grows in direct proportion to the number of stored items: double the data,
+double the time. $O(\log n)$ means the work grows in proportion to the
+\emph{logarithm} of the data, which is dramatically better: going from a thousand
+items to a million items multiplies the work by about 2, not by a thousand.
+\end{jargon}
+
+\subsection{The escape hatch: approximate search}
+
+\begin{jargon}{Approximate nearest neighbour (ANN)}
+Give up the guarantee. An ANN index returns vectors that are \emph{almost always}
+the true nearest neighbours, in exchange for being orders of magnitude faster.
+Because embeddings are themselves an imperfect model of meaning, the ninth-nearest
+document is rarely meaningfully worse than the tenth, so the trade is nearly free
+in practice.
+\end{jargon}
+
+\begin{jargon}{Recall@k}
+The measure of how much accuracy the approximation gave up. Run the query with the
+exact brute-force index to get the true $k$ nearest, run it again with the
+approximate index, and count the overlap. Recall@10 of $0.99$ means that on
+average 9.9 of the true 10 nearest were returned. It is a fraction between 0 and
+1, and it is the only honest way to judge an ANN index: an index that returns
+answers quickly but wrongly is worthless, so speed claims mean nothing without a
+recall number beside them.
+\end{jargon}
+
+This document will return to recall constantly, because measuring it against the
+brute-force index is precisely how this project proves its from-scratch algorithm
+is implemented correctly.
+
+% =====================================================================
+\section{HNSW: the idea, before the code}
+
+HNSW stands for \emph{Hierarchical Navigable Small World}. The name is a
+compression of three ideas stacked on top of each other. Take them one at a time.
+
+\subsection{Idea 1: a graph of neighbours}
+
+\begin{jargon}{Graph, node, edge}
+A \emph{graph} is a set of dots (\emph{nodes}) joined by lines (\emph{edges}). In
+this project every stored vector is a node, and an edge from node A to node B
+means "B is one of the vectors A knows about". Edges are stored simply as a list,
+per node, of the ids of its neighbours.
+\end{jargon}
+
+Suppose every vector is connected by an edge to a handful of vectors that are near
+it. Now searching becomes \emph{walking}: start at some node, look at its
+neighbours, and step to whichever neighbour is closer to the query. Repeat. When
+no neighbour is closer than where you are standing, stop; you are at a local
+minimum. This is called \textbf{greedy routing}.
+
+The appeal is that each step only examines a handful of nodes rather than all $n$.
+The problem is that greedy routing on a single graph of purely \emph{local} links
+gets stuck. If you start far from the query, every step is small, so crossing the
+space takes an enormous number of hops, and you can settle into a local minimum
+that is not the true nearest neighbour.
+
+\subsection{Idea 2: layers, a skip list for geometry}
+
+\begin{jargon}{Skip list}
+A classic data structure for ordered lists. The bottom level links every element
+to the next. The level above links only every second element or so, the level
+above that only every fourth, and so on. Searching starts at the sparse top and
+takes huge strides, dropping down a level whenever the next stride would overshoot.
+The strides shrink geometrically, so the search homes in on the target in
+$O(\log n)$ steps rather than scanning.
+\end{jargon}
+
+HNSW applies exactly that trick to geometry. Instead of one graph, it builds a
+\emph{stack} of graphs, called layers:
+
+\begin{itemize}
+  \item \textbf{Layer 0} contains \emph{every} node, densely connected to close
+        neighbours. This is where fine-grained local search happens.
+  \item \textbf{Higher layers} contain progressively fewer nodes, with edges that
+        therefore span much longer distances. These are the long strides.
+\end{itemize}
+
+A search starts at a single entry point on the topmost layer, greedily walks to the
+best node it can find there, then drops to the layer below and continues from that
+node. The top layers cross the space in a few enormous hops; the bottom layer does
+the careful local work. This is the "hierarchical" in the name, and it is what
+converts the walk into roughly $O(\log n)$ hops.
+
+\begin{jargon}{Small world network}
+A graph in which any node can reach any other in a very small number of hops,
+because a few long-range links short-circuit the otherwise local structure. The
+"six degrees of separation" property of social networks is the famous example.
+"Navigable" adds the requirement that a purely greedy walk, one that only ever
+steps closer to the target and never plans ahead, actually finds the target. The
+layer stack plus the neighbour heuristic of Section~\ref{sec:heuristic} are what
+make this graph navigable.
+\end{jargon}
+
+Figure~\ref{fig:layers} shows the structure this project actually builds.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=6mm]
+  % ---------- layer 2
+  \node[box, fill=accent!22] (a2) at (2.0, 6.4) {A};
+  \node[box, fill=accent!22] (g2) at (9.5, 6.4) {G};
+  \draw[flow, <->] (a2) -- (g2);
+  \node[lbl, anchor=west] at (11.2, 6.4) {layer 2: 2 nodes,\\very long hops};
+  \draw[linegrey, dashed] (0.4, 5.6) -- (13.6, 5.6);
+
+  % ---------- layer 1
+  \node[box, fill=accent!12] (a1) at (2.0, 4.4) {A};
+  \node[box, fill=accent!12] (d1) at (5.8, 4.4) {D};
+  \node[box, fill=accent!12] (g1) at (9.5, 4.4) {G};
+  \draw[flow, <->] (a1) -- (d1);
+  \draw[flow, <->] (d1) -- (g1);
+  \node[lbl, anchor=west] at (11.2, 4.4) {layer 1: $\approx 1/M$ of nodes,\\medium hops};
+  \draw[linegrey, dashed] (0.4, 3.6) -- (13.6, 3.6);
+
+  % ---------- layer 0
+  \foreach \x/\n in {1.0/A, 2.6/B, 4.2/C, 5.8/D, 7.2/E, 8.4/F, 9.5/G, 10.6/H} {
+     \node[box, minimum width=8mm] (\n 0) at (\x, 2.0) {\n};
+  }
+  \draw[flow, <->] (A0) -- (B0);
+  \draw[flow, <->] (B0) -- (C0);
+  \draw[flow, <->] (C0) -- (D0);
+  \draw[flow, <->] (D0) -- (E0);
+  \draw[flow, <->] (E0) -- (F0);
+  \draw[flow, <->] (F0) -- (G0);
+  \draw[flow, <->] (G0) -- (H0);
+  \draw[flow, <->] (A0) to[bend right=26] (C0);
+  \draw[flow, <->] (D0) to[bend right=26] (F0);
+  \node[lbl, anchor=west] at (11.2, 2.0) {layer 0: EVERY node,\\dense local links};
+
+  % ---------- vertical identity links
+  \draw[dflow, -] (a2) -- (a1);
+  \draw[dflow, -] (a1) -- (A0);
+  \draw[dflow, -] (g2) -- (g1);
+  \draw[dflow, -] (g1) -- (G0);
+  \draw[dflow, -] (d1) -- (D0);
+
+  \node[lbl, anchor=west, text width=4.2cm] at (0.2, 0.6)
+    {A node with top level $L$ exists on\\every layer $0..L$. Dashed blue lines\\are the same node on each layer.};
+\end{tikzpicture}}
+\caption{The layered graph. Node A has top level 2, so it exists on layers 0, 1
+and 2. Node B has top level 0, so it exists only at the bottom. Most nodes are
+like B.}
+\label{fig:layers}
+\end{figure}
+
+\subsection{Idea 3: which layer does a node go on?}
+
+Nothing decides this cleverly. It is a coin flip, drawn once per node at insert
+time, from a distribution chosen so that each layer up is about $M$ times rarer
+than the one below. The formula, straight from the paper and implemented in
+\code{HNSW.\_random\_level}, is:
+
+\[
+  \texttt{level} \;=\; \left\lfloor -\ln(u) \cdot m_L \right\rfloor,
+  \qquad u \sim \mathrm{uniform}(0,1),
+  \qquad m_L = \frac{1}{\ln M}
+\]
+
+\begin{jargon}{$M$ and $m_L$}
+$M$ is the project's main build-time knob: the number of neighbour links a node
+gets per layer (default 16). $m_L$ is a scaling constant for the level draw. Setting
+$m_L = 1/\ln M$ is the paper's recommendation, and it is what makes the layer
+populations shrink by a factor of exactly $M$ per level. \code{HNSWConfig} computes
+it automatically in \code{\_\_post\_init\_\_} unless you override it.
+\end{jargon}
+
+With $M = 16$: roughly 1 node in 16 reaches level 1, 1 in 256 reaches level 2, 1 in
+4096 reaches level 3. That geometric decay is what guarantees the number of layers
+grows like $\log n$, and it is directly verified by
+\code{test\_layer\_distribution\_is\_geometric} in the test suite.
+
+\begin{honest}{A subtlety the owner hit, and it is worth keeping}
+The README records that an early version of this test asserted layer 0 should
+contain all 800 nodes, and it failed at 754. The reason is a genuine trap:
+\code{level\_histogram()} buckets each node by its \emph{top} level, not by every
+layer the node occupies. Every node does live on layer 0, but only the $\approx
+1/M$ of nodes whose top level is 0 are counted in bucket 0. The distinction between
+"exists on layer 0" and "has top level 0" is exactly the kind of thing an
+interviewer probes, and the current test is correct: it asserts
+\code{sum(hist.values()) == len(data)}, that bucket 0 is the largest, that the
+buckets decay monotonically, and that the fraction with top level $\geq 1$ is
+within $0.04$ of $1/M$.
+\end{honest}
+
+% =====================================================================
+\section{Map of the codebase}
+
+The project is about 2{,}900 lines across four areas: the engine, an HTTP server, a
+benchmark harness, and tests. Figure~\ref{fig:tree} is the layout;
+Figure~\ref{fig:arch} is how the pieces depend on each other.
+
+\begin{figure}[H]
+\centering
+\begin{forest} dirtree
+[vector-db
+  [vectordb/ \textrm{\small the engine (no server, no benchmark)}
+    [distance.py \textrm{\small L2 / cosine / inner product, all as "smaller = closer"}]
+    [config.py \textrm{\small HNSWConfig dataclass, computes M0 and mL}]
+    [hnsw.py \textrm{\small \textbf{the heart}: graph, insert, search, heuristic, delete}]
+    [flat.py \textrm{\small brute-force exact index, the recall ground truth}]
+    [storage.py \textrm{\small binary snapshot format + write-ahead log}]
+    [collection.py \textrm{\small ids, metadata, filtered search, durability}]
+  ]
+  [server/
+    [app.py \textrm{\small FastAPI: /collections /insert /query /delete /health /save}]
+    [client.py \textrm{\small VectorDBClient, a thin httpx wrapper}]
+  ]
+  [benchmarks/
+    [generate\_embeddings.py \textrm{\small 20 Newsgroups + Vertex AI, cached to .npz}]
+    [run\_benchmark.py \textrm{\small recall/latency sweep: ours vs brute force vs FAISS}]
+    [data/embeddings.npz \textrm{\small 51 MB cache, committed so the bench runs offline}]
+    [results/results.json \textrm{\small the raw committed numbers}]
+  ]
+  [tests/ \textrm{\small 25 pytest tests}]
+  [scripts/demo.py \textrm{\small end-to-end demo}]
+  [docs/ \textrm{\small ARCHITECTURE.md, BENCHMARKS.md}]
+]
+\end{forest}
+\caption{Directory layout. The dependency arrow only ever points inward: the
+engine knows nothing about the server or the benchmark.}
+\label{fig:tree}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=9mm]
+  \node[extbox] (user) {User code /\\\code{scripts/demo.py}};
+  \node[extbox, right=34mm of user] (http) {HTTP client\\(\code{curl}, \code{VectorDBClient})};
+
+  \node[box, below=10mm of http] (app) {\code{server/app.py}\\FastAPI, one global lock};
+
+  \node[box, below=22mm of user, minimum width=42mm] (coll) {\code{collection.py}\\external ids, metadata,\\filtered search, durability};
+
+  \node[box, below left=14mm and -6mm of coll] (hnsw) {\code{hnsw.py}\\the ANN index};
+  \node[box, below right=14mm and -6mm of coll] (store) {\code{storage.py}\\snapshot + WAL};
+
+  \node[box, below=13mm of hnsw] (dist) {\code{distance.py}\\metrics};
+  \node[box, right=8mm of dist] (cfg) {\code{config.py}\\HNSWConfig};
+
+  \node[box, left=14mm of hnsw, fill=white] (flat) {\code{flat.py}\\exact, ground truth};
+
+  \node[store, below=13mm of store] (disk) {disk:\\\code{config.json}\\\code{graph.bin}\\\code{manifest.json}\\\code{wal.log}};
+
+  \draw[flow] (user) -- (coll);
+  \draw[flow] (http) -- (app);
+  \draw[flow] (app) -- (coll);
+  \draw[flow] (coll) -- (hnsw);
+  \draw[flow] (coll) -- (store);
+  \draw[flow] (hnsw) -- (dist);
+  \draw[flow] (hnsw) -- (cfg);
+  \draw[flow] (flat) -- (dist);
+  \draw[flow] (store) -- (disk);
+  \draw[dflow] (store) to[bend left=16]
+    node[lbl, midway] {reads/writes\\graph internals} (hnsw);
+
+  \node[lbl, anchor=west, text width=5.0cm] at (-8.6, -3.2)
+    {\code{flat.py} is not used at query\\time. It exists to be the truth\\that HNSW is measured against.};
+\end{tikzpicture}}
+\caption{Component dependencies. \code{collection.py} is the only module that
+knows about both the index and the disk; \code{hnsw.py} is pure in-memory
+algorithm and has no idea persistence exists.}
+\label{fig:arch}
+\end{figure}
+
+\begin{keyidea}{The layering decision worth defending}
+\code{hnsw.py} contains no file I/O, no HTTP, no notion of a user-facing id, and no
+metadata. It stores rows of floats and integer node ids, nothing more. Everything
+human-facing (string ids, metadata dicts, filters, durability) lives one level up
+in \code{collection.py}. This is why the index code reads like the paper: it was
+kept free of the concerns the paper does not discuss.
+\end{keyidea}
+
+% =====================================================================
+\section{\file{vectordb/distance.py}: making three metrics into one code path}
+
+\begin{jargon}{Distance metric}
+The rule for how far apart two vectors are. Different applications want different
+rules, and this project supports three.
+\end{jargon}
+
+\begin{itemize}
+  \item \textbf{L2 (Euclidean)}: ordinary straight-line distance, the length of the
+        arrow between the two points.
+  \item \textbf{Cosine}: the angle between the two arrows, ignoring their lengths.
+        This is what text embeddings almost always want, because a document's
+        topic is a direction, and the vector's magnitude carries little meaning.
+  \item \textbf{Inner product}: the dot product, which rewards both alignment
+        \emph{and} magnitude. Used by some recommendation models.
+\end{itemize}
+
+The module's central design decision is stated in its own docstring: every metric
+is expressed as a \textbf{distance where smaller means more similar}. This matters
+because the entire index only ever \emph{compares} distances. It never needs the
+true value, only the ordering. That unlocks three separate shortcuts:
+
+\begin{enumerate}
+  \item \textbf{L2 skips the square root.} The code returns \emph{squared}
+        Euclidean distance. The square root is a monotonically increasing
+        function, so it never changes which of two vectors is closer. Computing it
+        would be a wasted operation in the hottest loop in the program.
+  \item \textbf{Cosine becomes a dot product.} Vectors are L2-normalized (scaled to
+        length 1) once, at insert time. For two vectors already of length 1, the
+        cosine of the angle between them \emph{is} their dot product, so the
+        expensive division by the two magnitudes vanishes. Cosine distance is then
+        just $1 - \mathrm{dot}$, which is 0 for identical vectors.
+  \item \textbf{Inner product is a negated dot product.} A larger dot product means
+        more similar, which is backwards, so the code returns $-\mathrm{dot}$ to
+        restore "smaller is closer".
+\end{enumerate}
+
+After those transformations, cosine and inner product share the exact same
+machinery, and the whole of \code{distance\_batch} is three lines:
+
+\begin{lstlisting}[language=Python, caption={The complete distance kernel. \code{np.einsum("ij,ij->i", diff, diff)} squares every element of each row and sums along the row, giving one squared distance per row in a single vectorized call.}]
+if metric is Metric.L2:
+    diff = matrix - query
+    return np.einsum("ij,ij->i", diff, diff).astype(np.float32)
+if metric is Metric.COSINE:
+    return (1.0 - matrix @ query).astype(np.float32)
+# inner product
+return (-(matrix @ query)).astype(np.float32)
+\end{lstlisting}
+
+\begin{jargon}{Vectorized, and why \code{numpy} is here}
+Python executes loops slowly, because every iteration carries interpreter
+overhead. \code{numpy} stores numbers in tight blocks of memory and performs
+arithmetic on whole blocks inside compiled C. \code{distance\_batch} takes one
+query and an entire \emph{matrix} of candidate rows, and computes every distance in
+one call. This is the project's one and only use of \code{numpy}: the arithmetic.
+The graph logic, the heaps, the heuristic and the layer walk are all hand-written
+Python.
+\end{jargon}
+
+Two supporting functions round out the module. \code{normalize} scales rows to unit
+length and carefully leaves zero vectors alone (dividing by a zero norm would
+produce \code{NaN}, which would poison every later comparison). \code{prepare}
+applies the metric's required transformation to stored vectors, which today means
+"normalize if cosine, otherwise pass through".
+
+\begin{honest}{An invariant enforced by convention, not by the type system}
+\code{distance\_batch} silently assumes its \code{query} argument has already been
+normalized when the metric is cosine; its docstring says so, and every caller
+does honour it (\code{HNSW.add} and \code{HNSW.search} normalize on entry,
+\code{Collection.\_prefiltered} calls \code{prepare} first). But nothing checks. A
+future caller that forgets would not crash: it would silently return subtly wrong
+distances, and the only symptom would be a quietly degraded recall number. This is
+the kind of bug that is very hard to find later, and a cheap assertion or a
+distinct type for "prepared vector" would close it.
+\end{honest}
+
+% =====================================================================
+\section{\file{vectordb/config.py}: the knobs}
+
+A single \code{@dataclass} holds every tunable. Understanding these five names is
+most of understanding HNSW, so they are worth stating precisely.
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{8.3cm}@{}}
+\toprule
+\textbf{Knob} & \textbf{Default} & \textbf{What it does} \\
+\midrule
+\code{dim} & (required) & Length of every vector. Fixed for the life of the index. \\
+\code{metric} & \code{L2} & Which distance rule (Section 4). \\
+\code{M} & 16 & Links per node per layer above 0. Bigger means a better connected graph, more memory, slower builds. \\
+\code{M0} & $2M$ & Links per node on layer 0. The paper recommends double, because layer 0 does all the fine-grained work. \\
+\code{ef\_construction} & 200 & How many candidates to consider while \emph{building}. Build-time quality dial. \\
+\code{ef\_search} & 50 & How many candidates to consider while \emph{querying}. Runtime recall/latency dial. \\
+\code{mL} & $1/\ln M$ & Level-draw scaling (Section 2.3). \\
+\code{seed} & 42 & Seeds the level-draw RNG, so builds are reproducible. \\
+\code{extend\_candidates} & \code{False} & Heuristic option (Section~\ref{sec:heuristic}). \\
+\code{keep\_pruned\_connections} & \code{True} & Heuristic option (Section~\ref{sec:heuristic}). \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}{The single most important distinction between the knobs}
+\code{ef\_construction} is baked into the graph at build time. If you want to
+change it, you must rebuild the entire index. \code{ef\_search} is a pure
+\emph{query-time} dial: the same graph answers with recall 0.947 at 1.7\,ms or
+recall 0.9997 at 18\,ms depending only on what you pass at query time. This is why
+the benchmark sweeps \code{ef\_search} while holding $M$ and
+\code{ef\_construction} fixed, and it is why one built index can serve both a
+latency-critical path and an accuracy-critical path.
+\end{keyidea}
+
+\code{\_\_post\_init\_\_} does the derived work: it coerces a string metric into
+the \code{Metric} enum (so \code{HNSWConfig(dim=8, metric="l2")} works, which is
+what makes the HTTP layer's job easy), defaults \code{M0} to $2M$, computes $m_L$
+from $M$, and validates that \code{dim} is positive and $M \geq 2$.
+
+% =====================================================================
+\section{\file{vectordb/hnsw.py}: the index itself}
+
+This is the file the project exists for: 344 lines implementing Algorithms 1
+through 5 of Malkov \& Yashunin (arXiv:1603.09320). The algorithm numbering in its
+comments refers to the paper's numbering.
+
+\subsection{How the graph is physically stored}
+
+Four parallel structures, indexed by an integer \emph{node id}:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lp{9.8cm}@{}}
+\toprule
+\code{\_matrix} & One \code{numpy} array of \code{float32}, shape (capacity, dim).
+\textbf{A node's id is literally its row index.} \\
+\code{\_levels[node]} & The node's top layer, an integer. \\
+\code{\_links[node][layer]} & A Python list of the neighbour ids of \code{node} at
+that \code{layer}. \\
+\code{\_deleted} & A \code{set} of tombstoned node ids (Section~\ref{sec:delete}). \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{jargon}{\code{float32}, and why not \code{float64}}
+A single-precision floating-point number, 4 bytes wide, versus the 8 bytes Python
+uses by default. Embeddings carry nowhere near 8 bytes of meaningful precision, so
+this halves both memory and the bytes the CPU must pull from RAM for every
+distance computation. The distance kernel is memory-bound, so this is close to a
+2x win for free.
+\end{jargon}
+
+\code{\_ensure\_capacity} implements \textbf{amortized doubling}: when the matrix
+is full, allocate one of twice the size and copy. Copying sounds expensive, but
+because the capacity doubles, any given vector is copied only $O(\log n)$ times
+across the whole build, and the \emph{average} cost per insert stays constant. This
+is the same growth strategy behind Python's own \code{list} and C++'s
+\code{std::vector}.
+
+\subsection{Searching one layer (Algorithm 2)}
+
+\code{\_search\_layer} is the engine's core routine, used both by queries and,
+crucially, during construction. Its job: given a query, some starting nodes, and a
+budget \code{ef}, explore the layer's graph and return the best \code{ef} nodes it
+managed to find.
+
+\begin{jargon}{Heap (priority queue)}
+A structure that keeps items ordered just enough to always hand you the smallest
+one instantly, without paying to fully sort everything. Python's \code{heapq}
+provides a \emph{min}-heap (smallest first). To get a \emph{max}-heap (largest
+first), the standard trick, used here, is to store distances \emph{negated}: the
+smallest negative number is the largest positive one.
+\end{jargon}
+
+The routine runs two heaps at once, and the interplay between them is the whole
+algorithm:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Heap} & \textbf{Ordering} & \textbf{Question it answers} \\
+\midrule
+\code{candidates} & min-heap, nearest first & "What is the most promising place left to explore?" \\
+\code{results} & max-heap, farthest first, capped at \code{ef} & "What is the worst answer I am currently keeping?" \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{pseudocode}{Algorithm 2: \code{\_search\_layer(query, entry\_points, ef, layer)}}
+\Step{visited $\leftarrow$ set(entry\_points)}
+\Step{candidates $\leftarrow$ min-heap of (dist, node) for entry\_points}
+\Step{results $\leftarrow$ max-heap of (dist, node) for entry\_points, trimmed to ef}
+\Step{}
+\Step{\textbf{while} candidates is not empty:}
+\Indent{(c\_dist, c) $\leftarrow$ pop nearest from candidates}
+\Indent{worst $\leftarrow$ largest distance held in results}
+\Indent{\textbf{if} c\_dist > worst \textbf{and} len(results) $\geq$ ef:}
+\Indent{\hspace*{2em}\textbf{break} \ \ \ \ // STOPPING RULE, see below}
+\Indent{}
+\Indent{fresh $\leftarrow$ neighbours of c at layer, minus visited}
+\Indent{visited $\leftarrow$ visited $\cup$ fresh}
+\Indent{dists $\leftarrow$ distance\_batch(query, rows of fresh) \ \ // one numpy call}
+\Indent{\textbf{for} (d, n) in zip(dists, fresh):}
+\Indent{\hspace*{2em}\textbf{if} len(results) < ef \textbf{or} d < worst:}
+\Indent{\hspace*{4em}push (d, n) onto candidates \textbf{and} onto results}
+\Indent{\hspace*{4em}\textbf{if} len(results) > ef: evict the farthest}
+\Step{}
+\Step{\textbf{return} the (dist, node) pairs held in results}
+\end{pseudocode}
+
+\begin{keyidea}{The stopping rule is the entire optimization}
+The line \code{if c\_dist > worst and len(results) >= ef: break} is what makes the
+search fast, and it is subtle enough to be worth saying out loud. The candidate
+heap hands out nodes \emph{nearest first}. So the moment the nearest unexplored
+candidate is farther away than the worst answer already banked, every remaining
+candidate is farther still. Since exploring a node means looking at its neighbours,
+and neighbours are near their node, there is nothing promising left to find.
+Stop. Without this line the search would eventually visit the entire graph and be
+slower than brute force. With it, the search touches a tiny neighbourhood.
+
+Note that it is a \emph{heuristic}, not a proof: a distant node could in principle
+be a bridge to a very close one. That possibility is precisely why HNSW is
+\emph{approximate}, and why recall is 0.9997 rather than 1.0.
+\end{keyidea}
+
+Two implementation details in this function are worth noticing because they are
+where the Python cost lives. First, neighbours are filtered against \code{visited}
+and then distance-computed \textbf{as a batch}, one \code{numpy} call per expanded
+node, rather than one call per neighbour. The README records that this batching was
+a deliberate optimization. Second, \code{worst} is re-read from \code{results[0]}
+inside the inner loop, which is correct (the heap changes as items are pushed) and
+cheap (peeking at a heap's root is $O(1)$).
+
+\subsection{Greedy descent (\code{ef} = 1)}
+
+\code{\_greedy\_descend} is the degenerate case of the above: keep exactly one best
+node, walk to the closest neighbour, repeat until no neighbour improves. It is used
+on every layer \emph{above} 0, where the goal is not to collect answers but simply
+to arrive somewhere good cheaply before dropping down.
+
+\subsection{A full query (Algorithm 5)}
+
+\begin{pseudocode}{\code{search(query, k, ef\_search)}}
+\Step{\textbf{if} the index is empty: \textbf{return} []}
+\Step{\textbf{if} metric is COSINE: query $\leftarrow$ normalize(query)}
+\Step{ef $\leftarrow$ max(ef\_search, k) \ \ \ \ // never explore with fewer than k}
+\Step{}
+\Step{ep $\leftarrow$ entry\_point}
+\Step{\textbf{for} layer \textbf{from} max\_level \textbf{down to} 1:}
+\Indent{ep $\leftarrow$ \_greedy\_descend(query, ep, layer) \ \ // long strides, ef=1}
+\Step{}
+\Step{found $\leftarrow$ \_search\_layer(query, [ep], ef, 0) \ \ // careful work, ef>1}
+\Step{sort found by distance, ascending}
+\Step{}
+\Step{out $\leftarrow$ []}
+\Step{\textbf{for} (dist, node) \textbf{in} found:}
+\Indent{\textbf{if} node in \_deleted: \textbf{continue} \ \ // traversed, but not returned}
+\Indent{append (node, dist) to out; \textbf{if} len(out) $\geq$ k: \textbf{break}}
+\Step{\textbf{return} out}
+\end{pseudocode}
+
+Figure~\ref{fig:descent} traces this.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}
+  % query marker (kept clear of the layer bands)
+  \node[dec, fill=warnred!12, draw=warnred] (q) at (13.0, 7.9) {query $q$};
+  \node[lbl, anchor=east, text width=4.0cm] at (11.6, 7.9)
+    {every hop below is a step\\toward this point};
+
+  % ---- layer 2
+  \node[lbl, anchor=east, text width=2.4cm] at (0.6, 6.6) {\textbf{layer 2}\\greedy, ef=1};
+  \node[box, fill=accent!22] (e) at (1.6, 6.6) {entry};
+  \node[box, fill=accent!22] (x2) at (5.4, 6.6) {P};
+  \node[box, fill=okgreen!25, draw=okgreen] (y2) at (9.4, 6.6) {Q};
+  \draw[flow] (e) -- node[lbl, above]{hop 1} (x2);
+  \draw[flow] (x2) -- node[lbl, above]{hop 2} (y2);
+  \node[lbl, anchor=west, text width=3.4cm] at (10.4, 6.6) {no neighbour is closer:\\Q is the local best};
+  \draw[linegrey, dashed] (0.8, 5.9) -- (14.2, 5.9);
+
+  % ---- layer 1
+  \node[lbl, anchor=east, text width=2.4cm] at (0.6, 4.6) {\textbf{layer 1}\\greedy, ef=1};
+  \node[box, fill=accent!12] (q1) at (9.4, 4.6) {Q};
+  \node[box, fill=accent!12] (r1) at (11.0, 4.6) {R};
+  \node[box, fill=okgreen!25, draw=okgreen] (s1) at (12.4, 4.6) {S};
+  \draw[dflow] (y2) -- (q1);
+  \node[lbl, anchor=east] at (9.0, 5.25) {drop down};
+  \draw[flow] (q1) -- (r1);
+  \draw[flow] (r1) -- (s1);
+  \draw[linegrey, dashed] (0.8, 3.9) -- (14.2, 3.9);
+
+  % ---- layer 0
+  \node[lbl, anchor=east, text width=2.4cm] at (0.6, 2.2) {\textbf{layer 0}\\\_search\_layer,\\ef = max(efSearch,k)};
+  \node[box, fill=accent!12] (s0) at (12.4, 2.8) {S};
+  \draw[dflow] (s1) -- (s0);
+
+  \foreach \x/\y/\n in {10.6/2.9/a, 11.4/2.1/b, 12.0/3.4/c, 13.1/2.2/d, 13.5/3.1/e, 12.6/1.6/f, 11.2/3.3/g} {
+     \node[box, minimum width=6mm, minimum height=6mm, inner sep=2pt, font=\scriptsize] (\n) at (\x, \y) {};
+  }
+  \draw[flow, thin] (s0) -- (c); \draw[flow, thin] (s0) -- (d);
+  \draw[flow, thin] (s0) -- (e); \draw[flow, thin] (c) -- (g);
+  \draw[flow, thin] (c) -- (a);  \draw[flow, thin] (d) -- (f);
+  \draw[flow, thin] (a) -- (b);  \draw[flow, thin] (b) -- (f);
+
+  \begin{scope}[on background layer]
+    \node[draw=warnred, dashed, rounded corners=3pt, fit=(s0)(a)(b)(c)(d)(e)(f)(g), inner sep=5pt] (bag) {};
+  \end{scope}
+  \node[lbl, anchor=west, text width=3.9cm] at (14.0, 2.4)
+    {the ef best of this\\neighbourhood are kept,\\sorted, tombstones dropped,\\top k returned};
+
+  \node[lbl, anchor=west, text width=5.6cm] at (1.0, 0.6)
+    {Upper layers cross the space in a handful of long hops (that is the $O(\log n)$ part).
+     Layer 0 does the careful local work. Only layer 0 keeps more than one candidate.};
+\end{tikzpicture}}
+\caption{A query descending the layer stack. Each layer's local best becomes the
+next layer's entry point.}
+\label{fig:descent}
+\end{figure}
+
+\begin{keyidea}{Why \code{ef = max(ef\_search, k)} matters, and shows up in the numbers}
+You cannot return 10 answers from a candidate list of 5. This one clamp is,
+according to the project's own benchmark discussion, the reason its recall is
+\emph{higher} than FAISS's at \code{efSearch = 10} (0.9473 versus 0.9038): FAISS
+honours \code{efSearch = 10} literally, while this code quietly explores with
+\code{ef = 10} as well but never less than $k$. At $k = 10$ and
+\code{efSearch = 10} they coincide, yet the measured gap is real and this is the
+attributed cause. It is a good example of a benchmark comparison being not quite
+apples-to-apples for a defensible reason, and of the owner saying so rather than
+claiming a win.
+\end{keyidea}
+
+\subsection{Inserting a vector (Algorithm 1)}
+
+\begin{pseudocode}{\code{add(vector, node\_id=None)}}
+\Step{validate dim; normalize if COSINE}
+\Step{node $\leftarrow$ next free row; write vector into \_matrix[node]}
+\Step{level $\leftarrow$ \_random\_level(); \_links[node] $\leftarrow$ [[] for each layer 0..level]}
+\Step{}
+\Step{\textbf{if} the index was empty: entry\_point $\leftarrow$ node; \textbf{return} node}
+\Step{}
+\Step{// PHASE 1: fall from the top down to just above our own level, ef=1}
+\Step{ep $\leftarrow$ entry\_point}
+\Step{\textbf{for} lc \textbf{from} max\_level \textbf{down to} level+1:}
+\Indent{ep $\leftarrow$ \_greedy\_descend(vector, ep, lc)}
+\Step{}
+\Step{// PHASE 2: on every layer we actually live on, wire ourselves in}
+\Step{entry\_points $\leftarrow$ [ep]}
+\Step{\textbf{for} lc \textbf{from} min(max\_level, level) \textbf{down to} 0:}
+\Indent{candidates $\leftarrow$ \_search\_layer(vector, entry\_points, ef\_construction, lc)}
+\Indent{m $\leftarrow$ M0 \textbf{if} lc == 0 \textbf{else} M}
+\Indent{neighbours $\leftarrow$ \_select\_neighbors\_heuristic(vector, candidates, m, lc)}
+\Indent{\_links[node][lc] $\leftarrow$ neighbours}
+\Indent{}
+\Indent{\textbf{for} each neigh \textbf{in} neighbours: \ \ // links are BIDIRECTIONAL}
+\Indent{\hspace*{2em}append node to \_links[neigh][lc]}
+\Indent{\hspace*{2em}\textbf{if} len(\_links[neigh][lc]) > m\_max: \ \ // neigh is now over-full}
+\Indent{\hspace*{4em}re-run the heuristic on neigh's link list to prune it back}
+\Indent{}
+\Indent{entry\_points $\leftarrow$ all candidates \ \ // seed the next layer down}
+\Step{}
+\Step{\textbf{if} level > max\_level: entry\_point $\leftarrow$ node; max\_level $\leftarrow$ level}
+\end{pseudocode}
+
+Three things in that routine deserve emphasis.
+
+\textbf{Insertion is search plus wiring.} Phase 2 calls the very same
+\code{\_search\_layer} a query uses, just with budget \code{ef\_construction} (200)
+instead of \code{ef\_search} (50). This is why building is expensive: every single
+insert runs a full search. It is also why \code{ef\_construction} controls graph
+\emph{quality}, since a better search finds better neighbours to link to.
+
+\textbf{Links are bidirectional, which forces pruning.} When the new node links to
+a neighbour, the neighbour links back. But that neighbour did not consent to a new
+link and may now exceed its degree cap. So the code immediately re-runs the
+selection heuristic over the neighbour's entire link list and prunes it back to
+\code{m\_max}. Without this, popular nodes in dense regions would accumulate
+unbounded degree, memory would blow up, and expanding those hub nodes would become
+ruinously slow.
+
+\textbf{Layer 0 is twice as dense.} \code{m = M0 if lc == 0 else M}, with
+\code{M0 = 2M}. Layer 0 carries every node and does all the fine-grained work, so
+the paper recommends spending the extra memory exactly there.
+
+\begin{honest}{A latent bug in the \code{node\_id} parameter}
+\code{add()} accepts an explicit \code{node\_id}, used only by \code{rebuild()} to
+preserve ids. When passed, the code sets
+\code{self.\_size = max(self.\_size, node\_id + 1)}, which is correct for
+\code{rebuild}'s ascending iteration. But \code{\_size} doubles as "the next free
+row" for the default \code{node\_id=None} path. So interleaving an explicit
+high-numbered \code{add(v, node\_id=500)} with automatic inserts on the same index
+would leave rows 0..499 as uninitialized \code{np.empty} garbage that is
+nonetheless counted in \code{\_size}, and \code{save\_hnsw} would then serialize
+that garbage. No current caller does this (\code{rebuild} builds a fresh index and
+fills it in ascending order), so it is latent rather than live, but the parameter's
+contract is narrower than its signature suggests and nothing enforces it.
+\end{honest}
+
+\subsection{The neighbour-selection heuristic (Algorithm 4)}
+\label{sec:heuristic}
+
+This is the part the README calls out as the difference between a graph that works
+and one that does not, and it is the single best story in the project.
+
+The naive choice is: keep the $M$ nearest candidates. It is obvious, and it fails.
+The README records recall stalling around \textbf{0.7} with it. The reason is that
+in a dense cluster, a node's $M$ nearest neighbours are all in the \emph{same
+direction}, packed into the same blob. The node then has no link pointing anywhere
+else, whole regions of the space become unreachable, and greedy routing, which can
+only ever step to a listed neighbour, gets stuck.
+
+The heuristic instead applies a diversity test:
+
+\begin{keyidea}{The rule, in one sentence}
+Keep a candidate $e$ only if $e$ is closer to the base node than it is to any
+neighbour already selected. If $e$ is closer to something already picked than to
+the base, then that region is already covered and $e$ is redundant.
+\end{keyidea}
+
+\begin{figure}[H]
+\centering
+\resizebox{0.93\textwidth}{!}{
+\begin{tikzpicture}
+  % ---------- naive
+  \begin{scope}
+    \node[lbl, anchor=north, font=\small\bfseries] at (2.4, 3.5) {Naive: keep the M nearest ($M=2$)};
+    \fill[inkblue] (0,0) circle (3.2pt);
+    \node[lbl, anchor=north] at (0,-0.25) {base};
+    \foreach \x/\y in {2.0/0.35, 2.2/-0.1, 2.45/0.7} { \fill[accent] (\x,\y) circle (2.6pt); }
+    \fill[warnred] (-2.6, 0.1) circle (2.6pt);
+    \node[lbl, anchor=east] at (-2.75, 0.1) {far, but the\\only way west};
+    \draw[flow] (0,0) -- (2.0,0.35);
+    \draw[flow] (0,0) -- (2.2,-0.1);
+    \node[lbl, anchor=north, text width=4.6cm] at (2.4, -0.7) {Both links point the same way.\\Nothing points west: that region\\is now unreachable by a greedy walk.};
+  \end{scope}
+  % ---------- heuristic
+  \begin{scope}[xshift=9.4cm]
+    \node[lbl, anchor=north, font=\small\bfseries] at (0.0, 3.5) {Heuristic: diverse ($M=2$)};
+    \fill[inkblue] (0,0) circle (3.2pt);
+    \node[lbl, anchor=north] at (0,-0.25) {base};
+    \foreach \x/\y in {2.0/0.35, 2.2/-0.1, 2.45/0.7} { \fill[accent] (\x,\y) circle (2.6pt); }
+    \fill[okgreen] (-2.6, 0.1) circle (2.6pt);
+    \draw[flow] (0,0) -- (2.0,0.35);
+    \draw[flow, draw=okgreen] (0,0) -- (-2.6,0.1);
+    \draw[dflow, draw=warnred, dashed, -] (2.0,0.35) -- (2.2,-0.1);
+    \node[lbl, anchor=west, text width=2.9cm] at (2.6, -0.55) {rejected: closer to\\the selected point\\than to base};
+    \node[lbl, anchor=north, text width=5.4cm] at (0.0, -1.5) {The nearest is always kept. The second pick covers a NEW direction, so the graph stays navigable in every direction.};
+  \end{scope}
+\end{tikzpicture}}
+\caption{Why diversity beats proximity. This is the difference between recall
+$\approx 0.7$ and recall $> 0.95$, and \code{test\_diversity\_property}
+constructs exactly this configuration.}
+\label{fig:diversity}
+\end{figure}
+
+\begin{pseudocode}{Algorithm 4: \code{\_select\_neighbors\_heuristic(base, candidates, M, layer)}}
+\Step{working $\leftarrow$ min-heap of candidates (nearest first)}
+\Step{}
+\Step{\textbf{if} extend\_candidates: \ \ // OFF by default}
+\Indent{also push the neighbours-of-candidates onto working}
+\Step{}
+\Step{selected $\leftarrow$ []; discarded $\leftarrow$ []}
+\Step{\textbf{while} working is not empty \textbf{and} len(selected) < M:}
+\Indent{(cand\_dist, e) $\leftarrow$ pop nearest from working}
+\Indent{\textbf{if} selected is empty:}
+\Indent{\hspace*{2em}selected.append(e) \ \ // the nearest is ALWAYS kept}
+\Indent{\hspace*{2em}\textbf{continue}}
+\Indent{to\_selected $\leftarrow$ distances from e to every already-selected node}
+\Indent{\textbf{if} cand\_dist < min(to\_selected):}
+\Indent{\hspace*{2em}selected.append(e) \ \ // e opens a new direction}
+\Indent{\textbf{else}:}
+\Indent{\hspace*{2em}discarded.append((cand\_dist, e)) \ \ // redundant, set aside}
+\Step{}
+\Step{\textbf{if} keep\_pruned\_connections: \ \ // ON by default}
+\Indent{\textbf{while} discarded \textbf{and} len(selected) < M:}
+\Indent{\hspace*{2em}selected.append(nearest remaining discarded)}
+\Step{}
+\Step{\textbf{return} selected}
+\end{pseudocode}
+
+Both of the paper's optional refinements are implemented:
+
+\begin{itemize}
+  \item \textbf{\code{keep\_pruned\_connections}} (on by default). The diversity
+        filter can be brutal: in a tight cluster it might select only 2 nodes when
+        $M = 16$, leaving the node under-connected. This option backfills from the
+        set-aside pile, nearest first, until $M$ is reached.
+        \code{test\_keep\_pruned\_backfills} verifies both halves of this: with 8
+        collinear clustered points it returns exactly $M = 5$ with the option on,
+        and strictly fewer with it off.
+  \item \textbf{\code{extend\_candidates}} (off by default). Also considers the
+        neighbours of the candidates, widening the pool. The config docstring says
+        it is rarely needed and that leaving it off matches common
+        implementations.
+\end{itemize}
+
+\begin{honest}{\code{extend\_candidates} is implemented but never exercised}
+It is off by default, no test turns it on, and no benchmark run uses it. The code
+path is real and looks correct, but its \code{\_distances(base, [adj])} call inside
+a double loop computes distances \emph{one at a time}, which is exactly the
+per-element \code{numpy} pattern the rest of the file works hard to avoid. It is
+untested code. That is worth saying plainly, because "I implemented both options
+from the paper" and "I verified both options from the paper" are different claims,
+and only the first is true here.
+\end{honest}
+
+\subsection{Deletion, tombstones, and rebuild}
+\label{sec:delete}
+
+Deleting from a graph is genuinely awkward: ripping a node out can disconnect the
+small world and strand its neighbours. So the code does not.
+\code{mark\_deleted(node)} simply adds the id to a \code{\_deleted} set.
+
+\begin{jargon}{Tombstone / soft delete}
+Marking a record dead rather than physically removing it. The record still occupies
+space and is still walked over, but it is filtered out of results. Nearly every
+database does this, because it makes deletion $O(1)$ and avoids restructuring.
+\end{jargon}
+
+The consequence is precise and worth memorizing: \textbf{a tombstoned node is still
+traversed, but is never returned.} Its links keep doing their structural job of
+holding the graph together, while \code{search} skips it when assembling the
+output. The cost is that tombstones still consume memory and are still explored,
+so under a heavy delete workload the index slowly fills with dead weight.
+
+The escape hatch is \code{rebuild()}, exposed as \code{Collection.compact()}: build
+a fresh \code{HNSW} and re-insert only the live vectors, reusing their original node
+ids so the collection's id maps stay valid. It is a full rebuild and costs the same
+as one.
+
+\begin{honest}{\code{rebuild()} preserves ids but not \code{\_size} hygiene, and nothing tests it}
+Two observations. First, because \code{rebuild} re-adds with the original
+\code{node\_id}, the new index's \code{\_size} still spans the old id range, so a
+collection that deleted its highest-numbered vectors keeps a matrix as tall as
+before; the rows are unreachable but they are still allocated, and
+\code{save\_hnsw} still writes them to disk. Compaction therefore reclaims graph
+edges and search time, but not necessarily file size. Second, and more simply:
+\textbf{no test in the suite calls \code{compact()} or \code{rebuild()} at all.} The
+feature is documented in the README and in ARCHITECTURE.md, and it is the
+advertised answer to tombstone build-up, but it is unverified.
+\end{honest}
+
+% =====================================================================
+\section{\file{vectordb/flat.py}: the truth to measure against}
+
+Fifty-one lines, and conceptually the simplest file in the project: hold every
+vector in one matrix, and on a query compute every distance and sort. $O(n)$ per
+query, exactly correct by construction.
+
+Its importance is out of all proportion to its size. \textbf{It is the reference
+that makes every recall number in this project meaningful.} Without an exact
+index to compare against, "recall 0.9997" would be an unfalsifiable claim. With one,
+it is a measurement. It also doubles as the exact-search latency baseline in the
+benchmark, which is what lets the project say the ANN index is ~18x the throughput
+of exact search at recall 0.994.
+
+\code{search()} accepts an optional \code{allowed} set for filtered exact search.
+
+\begin{honest}{Quadratic insert, and a dead parameter}
+\code{add()} does \code{np.vstack([self.\_matrix, vec])}, which reallocates and
+copies the \emph{entire} matrix on every single call. Adding $n$ vectors one at a
+time is therefore $O(n^2)$ in copying, with no amortized doubling of the kind
+\code{hnsw.py} carefully implements. \code{add\_batch} makes it one copy per batch
+and is what the benchmark and every test actually use, so this never bites in
+practice. It remains an inconsistency: the same author solved this problem properly
+one file over.
+
+Separately, \code{FlatIndex.search}'s \code{allowed} parameter is dead code.
+\code{Collection.\_prefiltered} does not use \code{FlatIndex} at all; it hand-rolls
+its own filtered brute-force scan against \code{self.index.get\_vector(n)}. Nothing
+in the repository passes \code{allowed}.
+\end{honest}
+
+% =====================================================================
+\section{\file{vectordb/storage.py}: making it survive a crash}
+
+Two independent mechanisms live here, and understanding why \emph{both} are needed
+is the point.
+
+\subsection{The snapshot}
+
+A complete, self-describing binary image of an index. The exact byte layout is
+documented at the top of the file, and is worth reproducing because "documented
+binary format" is a claim the code actually honours:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Field} & \textbf{Type} & \textbf{Meaning} \\
+\midrule
+magic & 8 bytes & \code{VDBHNSW1}, a format fingerprint \\
+dim, metric, M, M0, ef\_con & 5 x uint32 & enough config to reconstruct \\
+size, entry\_pt, max\_level & 3 x int32 & graph header ($-1$ entry point = empty) \\
+per node & uint16 level & then, per layer: uint32 degree + degree x uint32 ids \\
+deleted & uint32 count + ids & the tombstone set \\
+vectors & size $\times$ dim float32 & the raw matrix, row-major, last \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{jargon}{Magic number, little-endian}
+A \emph{magic number} is a fixed byte string at the start of a file that identifies
+its format, so opening the wrong file fails loudly instead of producing nonsense;
+\code{\_read\_hnsw} raises \code{"bad snapshot magic"} on mismatch.
+\emph{Little-endian} means multi-byte integers are stored least-significant byte
+first, which is the native order on x86 and ARM. Pinning it in the format (the
+\code{<} in every \code{struct.pack("<I", ...)}) means the file is portable rather
+than dependent on whatever machine wrote it.
+\end{jargon}
+
+\code{save\_hnsw} is careful in a way worth calling out:
+
+\begin{lstlisting}[language=Python, caption={The atomic-write pattern.}]
+def save_hnsw(index: HNSW, path: str) -> None:
+    """Write ``index`` to ``path`` atomically (write to tmp, then rename)."""
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        _write_hnsw(index, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+\end{lstlisting}
+
+\begin{keyidea}{Why write to a temp file and rename}
+If you wrote directly to \code{graph.bin} and the machine lost power halfway, you
+would be left with a half-written graph and no way to know it. Instead the code
+writes a complete temp file, \code{fsync}s it (forcing the operating system to
+actually put the bytes on the physical disk rather than leave them in a cache), and
+only then calls \code{os.replace}, which is an \emph{atomic} rename at the
+filesystem level. A reader therefore sees either the entire old snapshot or the
+entire new one. Never a mixture. This same pattern is used for
+\code{config.json} and \code{manifest.json} via \code{\_write\_json\_durable}.
+\end{keyidea}
+
+\subsection{The write-ahead log}
+
+A snapshot alone is not enough. Snapshotting 54\,MB after every single insert would
+be absurd, but if you only snapshot occasionally, a crash loses everything since
+the last one. The write-ahead log resolves the tension.
+
+\begin{jargon}{Write-ahead log (WAL)}
+An append-only file. Before an operation is applied to the in-memory data, a
+description of it is appended to the log and forced to disk. Appending a few
+hundred bytes is fast; rewriting the whole index is not. After a crash you reload
+the last snapshot and \emph{replay} the log to catch up. Every serious database
+(PostgreSQL, SQLite, MySQL) works this way.
+\end{jargon}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=0mm]
+  % record framing
+  \node[box, minimum width=17mm, fill=accent!22] (m) at (0,0) {\code{Wrec}\\\scriptsize 4 B magic};
+  \node[box, minimum width=17mm, right=0mm of m, fill=accent!12] (l) {\code{length}\\\scriptsize uint32};
+  \node[box, minimum width=62mm, right=0mm of l] (p) {\code{payload}\\\scriptsize op byte | uint32 header len | JSON header | float32 vector};
+  \node[box, minimum width=17mm, right=0mm of p, fill=okgreen!22] (c) {\code{crc32}\\\scriptsize uint32};
+
+  \draw[decorate, decoration={brace, amplitude=5pt, mirror}, draw=inkblue]
+    ($(p.south west)+(0,-2mm)$) -- ($(p.south east)+(0,-2mm)$)
+    node[midway, below=6pt, lbl] {the crc is computed over exactly these bytes};
+
+  \node[lbl, anchor=west, text width=5.0cm] at (6.6, 1.35)
+    {A record is valid only if the magic matches,\\the full length of payload is present,\\AND the crc checks out.};
+
+  % torn tail
+  \node[lbl, anchor=west, font=\small\bfseries, text=warnred] at (-2.6, -2.9) {A crash mid-write leaves a torn tail:};
+  \node[box, minimum width=20mm, fill=okgreen!16] (r1) at (0.6,-3.9) {record 1\\\scriptsize intact};
+  \node[box, minimum width=20mm, right=0mm of r1, fill=okgreen!16] (r2) {record 2\\\scriptsize intact};
+  \node[box, minimum width=20mm, right=0mm of r2, fill=okgreen!16] (r3) {record 3\\\scriptsize intact};
+  \node[box, minimum width=26mm, right=0mm of r3, fill=warnred!16, draw=warnred] (r4) {record 4\\\scriptsize claims 64 B, has 16};
+  \draw[flow, draw=warnred] ($(r4.north)+(0,10mm)$) -- (r4.north);
+  \node[lbl, anchor=south, text=warnred, text width=4.0cm] at ($(r4.north)+(0,10mm)$) {power lost here,\\mid-write};
+  \draw[flow, draw=okgreen] (-2.4,-3.9) -- (r1.west);
+  \node[lbl, anchor=east, text width=2.0cm] at (-2.5,-3.9) {replay reads\\left to right};
+  \node[lbl, anchor=west, text width=4.4cm] at (9.0,-3.9)
+    {\code{break}. Records 1-3 are recovered;\\record 4 never happened, so no\\caller was ever told it had.\\That is the correct boundary.};
+\end{tikzpicture}}
+\caption{WAL record framing and torn-tail recovery. \code{test\_torn\_wal\_tail\_is\_discarded}
+literally appends \code{b"Wrec\textbackslash x40\textbackslash x00\textbackslash x00\textbackslash x00partialtruncated"} to a
+good log and asserts the 10 real records still load.}
+\label{fig:wal}
+\end{figure}
+
+\begin{keyidea}{Durability is about ordering, not about writing}
+The load-bearing detail is in \code{Collection.insert}:
+\begin{lstlisting}[language=Python]
+for vec, ext_id, meta in zip(vectors, ids, metadatas):
+    if self._wal is not None:
+        self._wal.log_insert(ext_id, meta, vec)   # fsync happens INSIDE here
+    self._apply_insert(ext_id, meta, vec)         # only now touch memory
+\end{lstlisting}
+The log record is fsync'd \emph{before} the in-memory graph is touched. Get that
+order backwards and you have a database that can acknowledge a write it then loses.
+Get it right and the guarantee is airtight: if the call returned, the data is on
+disk. Note the fsync is inside \code{\_append}, per record, which is why inserts are
+slow but simple to reason about; ARCHITECTURE.md says so explicitly and names the
+absence of group commit as a deliberate simplification.
+\end{keyidea}
+
+\begin{jargon}{CRC32}
+A checksum: a 32-bit number computed from a block of bytes, such that changing the
+bytes almost certainly changes the number. Storing it beside the payload lets a
+reader detect corruption or a partial write. Here it is what turns "the file might
+end mid-record" from a corruption bug into a clean, well-defined stopping point.
+\end{jargon}
+
+\code{WriteAheadLog.replay} is a generator that walks the file left to right and
+\code{break}s at the first record that fails \emph{any} check: wrong magic,
+payload truncated (\code{end + 4 > n}), or crc mismatch. Everything before it is
+yielded. This is exactly right, because records are appended in order, so a failure
+means the tail.
+
+% =====================================================================
+\section{\file{vectordb/collection.py}: the user-facing layer}
+
+\code{Collection} is where the raw index becomes usable software. It adds four
+things the paper never mentions.
+
+\subsection{Identity: string ids over integer rows}
+
+HNSW knows only integer row indices. Users want to say \code{"doc42"}. Two
+dictionaries, \code{\_ext\_to\_node} and \code{\_node\_to\_ext}, keep the mapping in
+sync, and \code{\_metadata} maps node id to an arbitrary dict.
+
+Re-inserting an existing id is handled as an overwrite: \code{\_apply\_insert}
+tombstones the old node and adds a fresh one. Note this means overwriting a vector
+leaks a tombstone into the graph, which is a reasonable choice but does mean an
+update-heavy workload degrades exactly like a delete-heavy one.
+
+\subsection{Filtered search: two strategies, honestly}
+
+\begin{jargon}{Filtered kNN}
+"Find the 10 most similar documents \emph{that are in the news category}." The
+predicate makes this much harder than it looks, because the graph knows nothing
+about metadata: it was built purely from geometry.
+\end{jargon}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tikzpicture}[node distance=8mm]
+  \node[dec] (q) at (0,0) {\code{flt} given?};
+  \node[box, right=26mm of q] (plain) {\code{index.search(v, k)}\\plain ANN};
+  \draw[flow] (q) -- node[lbl, above]{no} (plain);
+
+  \node[dec, below=14mm of q] (mode) {\code{filter\_mode}?};
+  \draw[flow] (q) -- node[lbl, right]{yes} (mode);
+
+  % prefilter branch
+  \node[box, below left=14mm and 4mm of mode, minimum width=44mm] (pre)
+    {\textbf{prefilter} (default)\\1. scan \code{\_metadata}, collect matching ids\\2. brute-force scan JUST those rows};
+  \draw[flow] (mode) -| node[lbl, above left]{\code{"prefilter"}} (pre);
+
+  \node[box, below right=14mm and 4mm of mode, minimum width=44mm] (post)
+    {\textbf{postfilter}\\1. ANN search for \code{k * overfetch} (default 8k)\\2. drop non-matching hits, keep first k};
+  \draw[flow] (mode) -| node[lbl, above right]{\code{"postfilter"}} (post);
+
+  \node[box, below=9mm of pre, fill=okgreen!12, draw=okgreen, minimum width=44mm] (prer)
+    {EXACT by construction.\\Cost O(matches): wins when the\\filter is selective.};
+  \draw[flow] (pre) -- (prer);
+
+  \node[box, below=9mm of post, fill=warnred!10, draw=warnred, minimum width=44mm] (postr)
+    {APPROXIMATE. Cheap when the filter\\passes most vectors. CAN RETURN\\FEWER THAN k: the walk is filter-blind.};
+  \draw[flow] (post) -- (postr);
+
+  \node[box, right=26mm of mode, fill=warnred!14, draw=warnred] (err) {\code{ValueError}\\unknown mode};
+  \draw[flow] (mode) -- (err);
+\end{tikzpicture}}
+\caption{\code{Collection.query} dispatch. Both strategies ship, and the choice is
+per-query rather than baked in.}
+\label{fig:filter}
+\end{figure}
+
+The honest framing here is genuinely good engineering. Neither strategy is
+universally right:
+
+\begin{itemize}
+  \item \textbf{Pre-filter} finds every matching node first, then scans only those.
+        Correct by construction; \code{test\_prefilter\_is\_exact} asserts it equals
+        brute force \emph{exactly}. But its cost is $O(\mathrm{matches})$, so a filter
+        matching half the database degenerates into scanning half the database.
+  \item \textbf{Post-filter} runs the normal ANN search with an enlarged budget
+        (\code{k * overfetch}, default 8x) and discards non-matching hits. Fast when
+        the filter passes most vectors. But the traversal cannot see the filter, so
+        with a selective predicate the graph may hand back 80 candidates of which
+        zero match, and \textbf{it silently returns fewer than $k$}.
+\end{itemize}
+
+\begin{honest}{The filter feature has a real gap, and the owner already names it}
+The README's own "what I'd do differently" says the right answer is a
+filter-\emph{aware} graph walk that threads the predicate into
+\code{\_search\_layer} (as Qdrant does), so traversal skips non-matching nodes
+without losing connectivity. That is correct and worth being ready to discuss.
+
+Two things the documents do \emph{not} say, which are visible in the code. First,
+the \code{prefilter} path iterates \code{self.\_metadata.items()} in Python for
+every query, so even a filter matching 3 rows out of a million pays a full
+million-element Python loop just to find them; there is no metadata index. The
+$O(\mathrm{matches})$ cost quoted in the docstring understates it, and the true cost
+is $O(n)$ in Python plus $O(\mathrm{matches})$ in numpy. Second, the postfilter path
+does not pass \code{overfetch} through from the HTTP layer at all
+(\code{QueryRequest} has no such field), so an HTTP client is stuck with 8x.
+\end{honest}
+
+\subsection{Durability, and the file layout on disk}
+
+A collection directory holds four files, and \emph{which} file holds \emph{what} is
+the interesting decision:
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{File} & \textbf{Written when} & \textbf{Holds} \\
+\midrule
+\code{config.json} & once, at creation & dim, metric, M, M0, ef\_construction, ef\_search, seed \\
+\code{graph.bin} & every \code{save()} & the HNSW snapshot (Section 8.1) \\
+\code{manifest.json} & every \code{save()} & the id maps and the metadata \\
+\code{wal.log} & every insert/delete & operations since the last \code{save()} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}{Why \code{config.json} is separate, a bug the crash test found}
+This is one of the project's best stories, and the README tells it. The crash test
+kills a process that never called \code{save()}. So there is a WAL, but no
+snapshot. Recovery then could not proceed, because the config needed to construct
+an index (dim, metric, M) lived only inside the snapshot manifest, which did not
+exist. The fix was to write \code{config.json} durably at collection \emph{creation},
+independent of snapshots, so that a WAL-only directory is fully recoverable. The
+test did not just check the feature; it forced a real design change.
+\end{keyidea}
+
+\code{load()} therefore reads config first, loads the snapshot only \code{if
+os.path.exists} for both \code{graph.bin} and \code{manifest.json}, and then always
+replays the WAL on top. \code{open()} is the friendly front door: it loads if
+\code{config.json} exists, otherwise creates, writes the config durably, replays
+any orphaned WAL, and attaches.
+
+\begin{honest}{A real defect: the index's config silently resets on reload}
+\code{Collection.load} builds \code{self.config} from \code{config.json} (correct),
+but then does \code{coll.index = load\_hnsw(graph\_path)}, and \emph{that} index
+carries a config reconstructed from the snapshot header, which stores only dim,
+metric, M, M0 and ef\_construction. Three settings are therefore lost, and one of
+them matters. Driving this directly on a saved and reloaded collection produces:
+
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}llp{4.3cm}@{}}
+\toprule
+\textbf{Setting} & \textbf{Configured $\rightarrow$ after reload} & \textbf{Consequence} \\
+\midrule
+\code{ef\_search} & 123 $\rightarrow$ \textbf{50} (default) & silent recall/latency change \\
+\code{seed} & 99 $\rightarrow$ 42 (default) & later inserts follow a different level draw \\
+\code{keep\_pruned\_connections} & \code{False} $\rightarrow$ \code{True} (default) & different graph on later inserts \\
+\code{extend\_candidates} & \code{True} $\rightarrow$ \code{False} (default) & different graph on later inserts \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\code{ef\_search} is the live one. \code{HNSW.search} reads its default from
+\emph{the index's} config, not the collection's, so a collection created with
+\code{ef\_search=123} answers unqualified queries with \code{ef=123} before a
+restart and \code{ef=50} after one. Nothing errors; recall just quietly changes. The
+other two heuristic flags are worse in kind but not in effect: they are not
+persisted \emph{anywhere}, not even in \code{config.json}, whose
+\code{\_config\_dict} omits them entirely.
+
+This is invisible to the test suite because every persistence test uses default
+values for exactly these fields. It is a small fix (have \code{load} rebuild the
+index's config from \code{config.json}, and add the two flags to
+\code{\_config\_dict}), and it is a very good thing to have found before an
+interviewer did.
+\end{honest}
+
+\begin{honest}{Recovery is correct but not identical, which the docs do say}
+Replay re-inserts each WAL record through the normal \code{add()} path. Because
+levels are drawn from a seeded RNG that starts fresh, and because insertion order
+into a differently-shaped graph produces different links, \textbf{the recovered
+graph is not bit-identical to the pre-crash graph.} It is a correct, searchable
+index containing exactly the right vectors, which for an ANN structure is fine, and
+ARCHITECTURE.md states this plainly rather than glossing it. The cost is that
+replay is $O(\mathrm{records} \cdot \log \mathrm{records})$, a full rebuild, so a
+collection with a long WAL is slow to open. The README's "what I'd do differently"
+names checkpointing more aggressively as the fix.
+\end{honest}
+
+% =====================================================================
+\section{\file{server/}: the HTTP layer}
+
+\begin{jargon}{FastAPI, Pydantic, ASGI}
+\emph{FastAPI} is a Python web framework: you write a function, decorate it with
+the URL it should answer, and the framework handles the HTTP. \emph{Pydantic} is the
+validation library it uses: declare a class with typed fields
+(\code{class InsertItem: id: str; vector: list[float]}) and malformed JSON is
+rejected with a helpful 422 error before your code ever runs. \emph{uvicorn} is the
+ASGI server that actually accepts the TCP connections.
+\end{jargon}
+
+\code{app.py} is 166 lines and holds collections in a module-level dict, guarded by
+a \code{threading.Lock}. On startup it scans \code{VECTORDB\_DATA\_DIR} (default
+\code{./data}) and loads every subdirectory containing a \code{config.json}, so the
+server survives restarts. Endpoints: \code{GET /health}, \code{GET /collections},
+\code{POST /collections}, \code{DELETE /collections/\{name\}},
+\code{POST /collections/\{name\}/insert}, \code{.../query}, \code{.../delete},
+\code{.../save}.
+
+\code{client.py} is a thin synchronous \code{httpx} wrapper with one method per
+endpoint, a context manager, and \code{raise\_for\_status()} on every call.
+
+\begin{honest}{The query endpoint does not take the lock}
+Every mutating endpoint does \code{with \_lock:}. \code{query} does not. Because
+these are \code{def} and not \code{async def} handlers, FastAPI runs them in a
+thread pool, so a query genuinely can execute concurrently with an insert. That
+insert mutates \code{\_links[neigh][lc]} lists, calls \code{\_ensure\_capacity} (which
+\textbf{rebinds \code{self.\_matrix} to a new array}), and appends to \code{\_levels}
+while the query is walking those exact structures.
+
+In practice CPython's global interpreter lock makes a torn read of any single
+object unlikely, and no test has ever caught it. But "unlikely under the GIL" is not
+a concurrency guarantee: a query reading \code{\_links} for a node whose links are
+mid-prune, or holding a stale \code{\_matrix} reference across a doubling, is a real
+race. The honest statement is that this server is safe for single-threaded use and
+has not been designed for, or tested under, concurrent read/write load. Reaching for
+a reader-writer lock would be the natural fix.
+\end{honest}
+
+\begin{honest}{Smaller server-layer observations}
+\begin{itemize}
+  \item \code{@app.on\_event("startup")} is deprecated in current FastAPI in favour
+        of the \code{lifespan} handler. It works, and emits a warning.
+  \item \code{drop\_collection} removes the collection from memory and closes its
+        WAL, but \textbf{does not delete its directory}. Creating a collection of the
+        same name afterwards calls \code{Collection.open}, which finds the surviving
+        \code{config.json} and silently resurrects the old data. "Dropped" is a
+        misleading name for what it does, and no test covers the drop-then-recreate
+        path.
+  \item \code{POST /collections/\{name\}/delete} takes a bare JSON array as its body
+        rather than a Pydantic model. It works, but it is the only endpoint that
+        breaks the schema convention.
+  \item \code{create\_collection} accepts \code{M}, \code{ef\_construction} and
+        \code{ef\_search} but not \code{metric}-specific options, \code{M0}, or the
+        heuristic flags. Combined with the config-reload defect above, an
+        \code{ef\_search} set at creation will not survive a server restart.
+  \item \code{\_load\_existing} swallows every exception with a bare
+        \code{except Exception: pass}, so a corrupt collection directory is skipped
+        silently at startup with no log line. The server would come up looking
+        healthy while missing data.
+\end{itemize}
+\end{honest}
+
+% =====================================================================
+\section{\file{benchmarks/}: the honest part}
+
+\subsection{Getting realistic data}
+
+\code{generate\_embeddings.py} pulls the 20 Newsgroups corpus (about 19{,}000
+real newsgroup posts across 20 categories, a standard text-classification dataset),
+strips headers and footers, truncates each document to 1{,}000 characters, and
+embeds it with Vertex AI \code{text-embedding-005} into 768 dimensions. Results are
+cached to \code{embeddings.npz}, which is committed (51\,MB) so the benchmark runs
+without an API key.
+
+\begin{keyidea}{Why real embeddings and not random vectors}
+This is a methodological point worth defending. Random Gaussian vectors in 768
+dimensions are nearly \emph{equidistant} from each other, a phenomenon called the
+curse of dimensionality. They have no cluster structure. An ANN index benchmarked on
+random data is measuring something that does not resemble any real workload, and
+tends to look worse than it is, because there are no clusters to exploit. Real text
+embeddings have the lumpy structure the algorithm is designed for. (The test suite
+does use random vectors, which is fine: there it is checking correctness, not
+performance.)
+\end{keyidea}
+
+\begin{keyidea}{The token-budget batching bug, and its fix}
+The README records this and the code shows it. Batching a fixed 200 documents per
+request worked on short test strings but blew the model's 20{,}000-input-token cap
+on real posts, one batch hitting 36{,}610 tokens. The fix, visible in \code{main()},
+is to grow each batch until an \emph{estimated} token budget is reached
+(\code{TOKEN\_BUDGET = 16000}, estimating 4 characters per token, plus 4 tokens of
+overhead per document), and to truncate each document to \code{MAX\_CHARS = 1000}.
+The estimate is deliberately conservative: 16{,}000 against a 20{,}000 cap leaves
+headroom for the estimator being wrong. The script also retries on HTTP 429 and 503
+with exponential backoff, and refreshes the auth token every 50 batches because a
+13-minute run outlives it.
+\end{keyidea}
+
+\subsection{The measurement harness}
+
+\code{run\_benchmark.py} L2-normalizes everything up front so that L2 distance ranks
+identically to cosine, which is what keeps this engine and FAISS on provably the
+same metric. It then splits 18{,}000 vectors into 17{,}000 base and 1{,}000 held-out
+queries with a seeded permutation, computes exact ground truth with
+\code{FlatIndex}, and measures three engines: this project's HNSW swept over
+\code{efSearch}, its \code{FlatIndex}, and FAISS \code{IndexHNSWFlat} plus
+\code{IndexFlatL2} at matched $M$ and \code{efConstruction}.
+
+\begin{jargon}{FAISS, p50/p95, QPS}
+\emph{FAISS} is Facebook AI Research's similarity-search library: heavily optimized
+C++ with hand-written SIMD (instructions that compute on many numbers at once). It
+is the reference implementation this project measures itself against, and it is
+imported in exactly one file. \emph{p50} is the median latency (half of queries are
+faster); \emph{p95} is the 95th percentile (only 1 query in 20 is slower), which is
+what actually determines whether users perceive a system as sluggish. \emph{QPS} is
+queries per second.
+\end{jargon}
+
+\subsection{What the numbers say, and what I observed}
+\label{sec:results}
+
+The committed \code{results.json} is reproduced below, and it was
+\textbf{independently re-run for this document} from the committed embedding cache;
+the observed numbers are in Section~\ref{sec:repro}.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=13cm, height=7.4cm,
+  xlabel={median latency per query (ms, log scale)},
+  ylabel={recall@10},
+  xmode=log, log basis x=10,
+  grid=both, grid style={linegrey!50},
+  legend pos=south east, legend style={font=\small, draw=linegrey},
+  ymin=0.89, ymax=1.005,
+  every axis plot/.append style={thick, mark size=2pt},
+  label style={font=\small}, tick label style={font=\small},
+]
+\addplot[color=inkblue, mark=*] coordinates {
+  (1.67,0.9473) (2.32,0.9802) (3.73,0.9938) (5.38,0.9980) (10.73,0.9994) (17.97,0.9997)
+};
+\addlegendentry{ours (from scratch, Python)}
+\addplot[color=warnred, mark=square*] coordinates {
+  (0.13,0.9038) (0.18,0.9648) (0.28,0.9886) (0.46,0.9970) (0.79,0.9987) (1.34,0.9991)
+};
+\addlegendentry{FAISS IndexHNSWFlat (C++)}
+\addplot[color=okgreen, mark=triangle*, only marks, mark size=3pt] coordinates {(65.69,1.0)};
+\addlegendentry{ours, exact brute force}
+\end{axis}
+\end{tikzpicture}
+\caption{The recall/latency trade-off, from the committed \code{results.json}. The
+two curves have the \emph{same shape}, which is the correctness result. The
+horizontal gap between them, roughly one order of magnitude, is the Python-versus-C
+cost. Note the exact baseline sits far off to the right at 65.7\,ms.}
+\label{fig:curve}
+\end{figure}
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{ours}} & \multicolumn{3}{c}{\textbf{FAISS}} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+\textbf{efSearch} & recall@10 & p50 ms & QPS & recall@10 & p50 ms & QPS \\
+\midrule
+10  & 0.9473 & 1.67  & 538 & 0.9038 & 0.13 & 7256 \\
+20  & 0.9802 & 2.32  & 418 & 0.9648 & 0.18 & 5240 \\
+40  & 0.9938 & 3.73  & 268 & 0.9886 & 0.28 & 3256 \\
+80  & 0.9980 & 5.38  & 184 & 0.9970 & 0.46 & 2129 \\
+160 & 0.9994 & 10.73 & 93  & 0.9987 & 0.79 & 1192 \\
+320 & \textbf{0.9997} & 17.97 & 55  & 0.9991 & 1.34 & 724 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}{Read this trade-off out loud; it is the project's strongest result}
+Two claims, and they point in opposite directions. Both are true, and stating both
+is the point.
+
+\textbf{The algorithm is right.} At every single matched \code{efSearch}, this
+from-scratch Python index achieves recall \emph{at least as high} as FAISS, topping
+out at \textbf{0.9997}. Recall is a property of the graph and the search, not of the
+language. Matching a C reference on recall at matched parameters is exactly the
+evidence that the graph construction, the greedy routing and the diversity
+heuristic were implemented correctly. This is what the project set out to prove.
+
+\textbf{The implementation is slow, by a factor of 10 to 13.} FAISS answers each
+query 10-13x faster and builds the index in 4.6\,s against 1{,}173\,s, roughly
+250x. That is not a small gap and it is not hidden: it is in the README, in
+BENCHMARKS.md, and in the raw JSON.
+
+The reason is entirely uninteresting and entirely expected: FAISS is compiled C++
+with SIMD distance kernels and contiguous memory; this is CPython walking Python
+lists of lists and making many small \code{numpy} calls, each carrying interpreter
+overhead that dwarfs the arithmetic itself. \textbf{The gap is the whole reason
+libraries like FAISS exist.} A candidate who reports it plainly and can explain its
+cause understands the system; one who hides it does not. The README's own
+"what I'd do differently" correctly identifies the fix (contiguous adjacency arrays,
+and dropping the inner loop into Cython/Rust/C).
+\end{keyidea}
+
+And the point of an ANN index survives all of this intact: even the \emph{slow}
+Python HNSW at \code{efSearch=40} does 268 QPS at recall 0.994, against 15 QPS for
+its own exact brute force. That is ~18x the throughput for 0.6\% of the accuracy.
+
+\begin{honest}{"Exact" baselines disagreed by 1 in 10,000 once, and did not on re-run}
+BENCHMARKS.md prints the exact baselines under the heading
+"recall@10 = 1.000 by definition". For \code{FlatIndex} that is true, since it
+\emph{is} the ground truth and trivially matches itself. But the committed
+\code{results.json} records FAISS \code{IndexFlatL2} at
+\textbf{\code{"recall@10": 0.9999}}, not 1.0: on that run, two exact searches
+disagreed on roughly one neighbour in ten thousand.
+
+\textbf{The re-run for this document produced exactly 1.0}, so the disagreement is
+real in the committed artifact but did not reproduce. That is itself the tell. The
+likely cause is floating-point tie-breaking: with \code{float32} arithmetic, two
+vectors at nearly identical distances can swap at the $k$-th position, and the
+summation order inside a multi-threaded BLAS matrix multiply is not fixed across
+runs or machines. (This explanation is \emph{inferred}; the disagreeing query was
+not isolated.)
+
+Worth being ready for, because an interviewer reading \code{results.json} will see
+a 0.9999 sitting directly under a document that says "1.000 by definition", and
+"by definition" is doing quiet work the raw data does not quite support.
+\end{honest}
+
+\begin{honest}{Reproduction command mismatch between the two documents}
+\code{run\_benchmark.py} defaults \code{--ef-values} to \code{10,20,40,80,160}. The
+README's reproduce block says \code{python benchmarks/run\_benchmark.py --queries
+1000}, which would therefore \textbf{not} produce the \code{efSearch = 320} row that
+the README's own table shows. BENCHMARKS.md gets it right and passes
+\code{--ef-values 10,20,40,80,160,320} explicitly. The README's command is
+incomplete for the table printed above it.
+\end{honest}
+
+% =====================================================================
+\section{\file{tests/}: 25 tests, and what they actually pin down}
+
+\begin{center}
+\small
+\begin{tabular}{@{}llp{7.0cm}@{}}
+\toprule
+\textbf{File} & \textbf{n} & \textbf{What it pins down} \\
+\midrule
+\code{test\_hnsw.py} & 7 & Recall $\geq 0.90$ vs brute force on all three metrics; recall never falls as \code{ef} rises; the geometric layer distribution; empty and single-node indexes; results come back sorted. \\
+\code{test\_heuristic.py} & 3 & Bounded degree and no duplicates; the diversity property, on a hand-built geometry; \code{keep\_pruned} backfills to exactly $M$ while off returns fewer. \\
+\code{test\_filter.py} & 5 & Prefilter equals brute force \emph{exactly}; postfilter results all match; list-membership filters; callable filters; the \code{\_matches} helper. \\
+\code{test\_persistence.py} & 3 & Snapshot round-trip returns identical search results and an identical level histogram; collection save/load; deletes survive a save. \\
+\code{test\_crash.py} & 3 & \textbf{A real subprocess is killed with \code{os.\_exit(137)} mid-batch}; WAL-only reopen; a torn tail is discarded. \\
+\code{test\_server.py} & 4 & Health; the full insert/query/filter/delete flow; duplicate-name conflict; save. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}{The crash test is the one to talk about}
+Most projects claiming "crash-safe" test it by calling a function named something
+like \code{simulate\_crash()}. This one spawns a genuine child process
+(\code{crash\_worker.py}), has it insert 60 of 100 vectors, and then calls
+\code{os.\_exit(137)}, which terminates immediately: no cleanup handlers, no
+buffer flushing, no \code{finally} blocks, nothing beyond what the WAL already
+fsync'd per record. The parent then asserts the return code is really 137, asserts
+\code{manifest.json} does \emph{not} exist (proving recovery came from the WAL
+alone and not from a snapshot), reopens the directory, and checks that all 60
+committed vectors are present \emph{and searchable} by querying each one back. That
+is a real durability test, and it is the reason the \code{config.json} design exists.
+\end{keyidea}
+
+\begin{honest}{Gaps in the suite, stated plainly}
+\begin{itemize}
+  \item \textbf{\code{compact()} / \code{rebuild()} is never tested.} The advertised
+        answer to tombstone build-up has zero coverage.
+  \item \textbf{\code{extend\_candidates=True} is never tested.}
+  \item \textbf{No test round-trips a non-default \code{ef\_search}, \code{seed} or
+        heuristic flag through save/load}, which is exactly why the config-reset
+        defect in Section 9.3 survives.
+  \item \textbf{No concurrency test.} The server's lock discipline is unverified.
+  \item \code{test\_postfilter\_results\_all\_match} contains the expression
+        \code{assert X.issubset(A) or X.issubset(expected | set())}, where the
+        second branch's \code{| set()} is a no-op union. A two-branch assertion
+        joined by \code{or} is weak by construction: it passes if \emph{either}
+        holds. The variable \code{expected} is computed and then used only in that
+        vacuous second branch. This test asserts much less than it appears to.
+  \item \code{test\_recall\_increases\_with\_ef} asserts \code{high >= low}, and its
+        comment says "larger ef never hurts recall". As a monotonicity claim over a
+        single pair of \code{ef} values on one seed, this is a weak check; it would
+        pass if both were 0.
+  \item \code{crash\_worker.py} imports \code{Metric} and uses it;
+        \code{test\_crash.py} imports \code{Metric} and \code{HNSWConfig} but
+        \code{Metric} is unused there. Cosmetic.
+\end{itemize}
+\end{honest}
+
+% =====================================================================
+\section{Verification: what I ran, and what I saw}
+\label{sec:repro}
+
+Everything in this section was executed rather than read from a document.
+
+\subsection{The test suite}
+
+\code{pytest} against the committed source: \textbf{25 passed} in 433\,s, which
+confirms the README's "all 25 tests pass" exactly, both the count and the outcome.
+The suite takes over seven minutes because every test builds a real graph in pure
+Python, which is itself corroboration of the build-time finding.
+
+\begin{honest}{The crash test needs the package installed, and fails confusingly otherwise}
+On a first run against a bare checkout with the source merely on \code{PYTHONPATH},
+\code{test\_crash\_mid\_batch\_recovers\_committed} \emph{failed}. The cause is
+worth knowing. The test spawns \code{crash\_worker.py} as a subprocess, and Python
+puts only the \emph{script's own directory} (\file{tests/}) on that child's
+\code{sys.path}, not the parent's working directory. The child therefore dies with
+\code{ModuleNotFoundError: No module named 'vectordb'} and exits 1, so the test's
+\code{assert proc.returncode == 137} fails with the thoroughly misleading
+\code{assert 1 == 137}: it looks like a durability failure and is actually an import
+failure.
+
+Running \code{pip install -e .} first, which is exactly what the README's setup
+section instructs, makes all 25 pass. So this is not a defect in the project, and
+the documented path works. But the failure mode is silently confusing, and a
+reviewer who skips the install will conclude the crash-safety story is broken.
+Passing \code{env=\{...\, "PYTHONPATH": repo\_root\}} to \code{subprocess.run} would
+make the test robust to how it is invoked.
+\end{honest}
+
+\subsection{The benchmark, re-run}
+
+The benchmark was re-run from the committed embedding cache, against FAISS 1.13.2,
+at the parameters the documents specify: $M$ of 16, a build budget of 200, $k$ of
+10, and 1{,}000 held-out queries, with the search budget swept over 10, 20, 40, 80,
+160 and 320.
+
+It was run in a \emph{scratch copy} of the tree, deliberately. The harness
+overwrites the committed \code{results.json} unconditionally, and a document build
+should not silently replace the numbers it set out to check.
+
+\begin{center}
+\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{recall@10, committed}} & \multicolumn{2}{c}{\textbf{recall@10, observed}} & \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+\textbf{efSearch} & ours & FAISS & ours & FAISS & \textbf{observed p50 gap} \\
+\midrule
+10  & 0.9473 & 0.9038 & 0.9473 & 0.9097 & 12.6x \\
+20  & 0.9802 & 0.9648 & 0.9803 & 0.9624 & 14.0x \\
+40  & 0.9938 & 0.9886 & 0.9937 & 0.9886 & 14.1x \\
+80  & 0.9980 & 0.9970 & 0.9979 & 0.9972 & 11.7x \\
+160 & 0.9994 & 0.9987 & 0.9993 & 0.9992 & 16.8x \\
+320 & \textbf{0.9997} & 0.9991 & \textbf{0.9996} & 0.9995 & 10.6x \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{What reproduced.} The recall curve, essentially exactly: every value lands
+within $0.0001$ of the committed number, and the headline \textbf{0.9997 came back
+as 0.9996} (99.96\%). The central correctness claim also held at every single
+matched \code{efSearch}: \textbf{our recall was at least as high as FAISS's},
+6 out of 6. That is the claim that matters, and it is confirmed.
+
+\textbf{What did not reproduce exactly, and why.} The tiny recall wobbles
+($0.9802 \rightarrow 0.9803$) are interesting given the build is seeded
+(\code{seed=1}) and should be deterministic. The likely cause is the same
+floating-point non-determinism discussed above: \code{matrix @ query} dispatches to
+a multi-threaded BLAS whose summation order is not fixed, so distances differ in
+the last bit and \code{argsort} ties break differently. (\emph{Inferred}, not
+proven.)
+
+\begin{honest}{My latency numbers are NOT a clean reproduction, and I will not pretend otherwise}
+The absolute timings I observed differ substantially from the committed ones, in
+both directions, and they should not be quoted as a confirmation:
+
+\begin{itemize}
+  \item \textbf{The ANN sweep ran faster than committed} (0.94\,ms vs 1.67\,ms p50
+        at \code{efSearch}=10). Different machine and BLAS from the one
+        BENCHMARKS.md describes (an i7-1185G7).
+  \item \textbf{Build time and brute force were contaminated.} I had the test suite
+        running concurrently during the build and ground-truth phases, so build
+        came out at 1{,}779\,s against the committed 1{,}173\,s, and our brute force
+        at 183\,ms against 65.7\,ms. Those two numbers measure CPU contention, not
+        the engine. The \code{efSearch} sweep ran after the suite had finished and
+        is clean.
+  \item \textbf{The observed speed gap was 10.6x to 16.8x}, against the README's
+        stated "10-13x". The claim is directionally right and the order of
+        magnitude is solid, but the exact multiple is machine-specific and the upper
+        end of my range exceeds the README's. The honest phrasing is
+        "roughly an order of magnitude", which both runs support.
+\end{itemize}
+Reproducing a latency figure properly needs a quiet machine and the same hardware.
+Reproducing the \emph{recall} figure needs neither, which is precisely why recall is
+the claim the project should lead with.
+\end{honest}
+
+\subsection{Other checks}
+
+\begin{itemize}
+  \item \textbf{The config-reload defect} (Section 9.3): confirmed by direct
+        execution, not by reading. A collection was created with \code{ef\_search}
+        set to 123, \code{seed} to 99, \code{keep\_pruned\_connections} to
+        \code{False} and \code{extend\_candidates} to \code{True}. It was then
+        saved, reloaded, and its index config inspected: the values came back as
+        50, 42, \code{True} and \code{False} respectively.
+  \item \textbf{The license contradiction} (below): confirmed by reading both files.
+\end{itemize}
+
+\begin{honest}{The package metadata contradicts the LICENSE file}
+\file{LICENSE} is the \textbf{PolyForm Strict License 1.0.0}, which permits reading
+the source but forbids reuse and redistribution. \file{pyproject.toml} line 11
+declares \code{license = \{ text = "MIT" \}}, and MIT permits essentially
+unrestricted reuse.
+
+These are not compatible, and the MIT string is the one that gets baked into the
+package metadata for any build. Git history shows the license was switched to
+PolyForm in commit \code{0ecbb8b} ("Switch license to PolyForm Strict 1.0.0") and
+\code{pyproject.toml} was not updated with it. This is a one-line fix and, unlike
+most findings in this document, it is the only one with legal rather than technical
+consequences. It should be corrected.
+\end{honest}
+
+% =====================================================================
+\section{Honest summary: what this project is and is not}
+
+\begin{keyidea}{What it genuinely demonstrates}
+\begin{itemize}
+  \item A correct, from-scratch HNSW: layer generation, greedy routing, Algorithm 2
+        search, and the Algorithm 4 diversity heuristic, \emph{verified} to match a
+        C reference on recall at matched parameters.
+  \item Real durability engineering: fsync ordering, atomic rename, CRC-framed
+        records, torn-tail recovery, and a crash test that kills a real process.
+  \item Honest measurement: an exact ground-truth index, real embeddings rather than
+        random vectors, and a reported 10-13x deficit against the C library
+        rather than a hidden one.
+  \item Clean layering: an index that knows nothing about disks, ids or HTTP.
+\end{itemize}
+\end{keyidea}
+
+\begin{honest}{What it is not, collected in one place}
+\begin{itemize}
+  \item \textbf{Not fast to build.} 1{,}173\,s for 17{,}000 vectors. The insert path
+        is the real weakness and the README says so first.
+  \item \textbf{Not concurrent.} One global lock, and the query path does not even
+        take it. Single-process, single-node: no sharding, no replication.
+  \item \textbf{Not memory-efficient.} Raw \code{float32} throughout, no product or
+        scalar quantization, and Python lists of lists for adjacency. 54.6\,MB on
+        disk for 17{,}000 vectors, of which ~52\,MB is the vectors themselves.
+  \item \textbf{Not filter-aware in the graph walk}, so filtered search is either
+        exact-but-linear or approximate-and-possibly-short.
+  \item \textbf{Carrying one real defect} (config reset on reload), \textbf{one
+        latent one} (the \code{node\_id} contract), \textbf{one legal
+        inconsistency} (MIT vs PolyForm), \textbf{one untested advertised feature}
+        (\code{compact()}), and \textbf{one weak test}
+        (\code{test\_postfilter\_results\_all\_match}).
+\end{itemize}
+None of these undermine the project. A from-scratch HNSW that matches FAISS on
+recall is a genuine result. But every one of them is better heard from this document
+than from an interviewer.
+\end{honest}
+
+\subsection*{Things this document inferred rather than confirmed}
+
+In the interest of the same honesty the project applies to itself:
+
+\begin{itemize}
+  \item The claim that the \code{prefilter} Python loop over \code{\_metadata} is
+        $O(n)$ rather than the docstring's $O(\mathrm{matches})$ is read from the
+        code, not measured; no benchmark exercises filtered search at scale.
+  \item The explanation that the FAISS \code{IndexFlatL2} recall of 0.9999 is
+        caused by \code{float32} tie-breaking is \emph{inferred}. It is the standard
+        explanation and no other plausible cause presents itself, but the specific
+        disagreeing query was not isolated and examined.
+  \item The server race described in Section 10 is read from the code and from
+        FastAPI's documented threadpool behaviour for \code{def} handlers. It was
+        not reproduced under load.
+  \item The characterization of the 10-13x gap as interpreter overhead rather than
+        algorithmic difference follows the README's account and is consistent with
+        the recall curves matching, but no profiler was run to attribute the time.
+\end{itemize}
+
+\vfill
+\begin{center}
+\small\itshape
+Built from the repository source. Where the code and the prose disagreed, the code
+was taken as the truth and the disagreement recorded above.
+\end{center}
+
+\end{document}
